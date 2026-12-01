@@ -13,7 +13,8 @@
     "qstash:schedule": "tsx scripts/setup-qstash-schedule.ts",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "drizzle-kit migrate",
-    "db:baseline": "tsx scripts/db-baseline.ts"
+    "db:baseline": "tsx scripts/db-baseline.ts",
+    "entities:sync": "tsx scripts/sync-entities.ts"
   },
   "dependencies": {
     "@neondatabase/serverless": "^1.2.0",
