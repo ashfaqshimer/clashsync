@@ -2,7 +2,7 @@
 
 import type { ReactNode } from "react";
 import { BellRing, ChevronDown } from "lucide-react";
-import { alertLeadLabel } from "@/lib/alerts";
+import { alertScheduleLabel } from "@/lib/alerts";
 import { IconChip } from "@/app/_components/ui/badge";
 
 /**
@@ -14,14 +14,14 @@ export function AccountSection({
   collapsed,
   webhookOn,
   dmOn,
-  leadMinutes,
+  alertMinutes,
   children,
 }: {
   /** Fold it away: the village is linked to the viewer and alerts are on. */
   collapsed: boolean;
   webhookOn: boolean;
   dmOn: boolean;
-  leadMinutes: number;
+  alertMinutes: number[];
   children: ReactNode;
 }) {
   if (!collapsed) {
@@ -42,7 +42,7 @@ export function AccountSection({
         <span className="flex-1 min-w-0">
           <span className="block font-display text-base text-cream">Alerts &amp; account</span>
           <span className="block text-xs font-semibold text-muted truncate">
-            Alerts on · {where} · {alertLeadLabel(leadMinutes).toLowerCase()}
+            Alerts on · {where} · {alertScheduleLabel(alertMinutes).toLowerCase()}
           </span>
         </span>
         <span className="text-xs font-bold text-muted max-sm:hidden group-open:hidden">Change</span>

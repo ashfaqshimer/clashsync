@@ -34,8 +34,8 @@ export interface VillageSnapshot {
   webhookAlerts: boolean;
   /** Alerts sent as a DM to the owner. */
   dmAlerts: boolean;
-  /** Minutes before a finish that alerts go out (0 = when done). */
-  alertLeadMinutes: number;
+  /** Reminders, in minutes before a finish (0 = when done), largest first. */
+  alertMinutes: number[];
   /** "Anything sitting idle?" nudge an hour after an upgrade finishes with no re-sync. */
   idleReminders: boolean;
   /** Message an hour before bedtime when something would sit idle overnight. */
@@ -133,7 +133,7 @@ export async function getVillage(tag: string): Promise<LoadedVillage | null> {
     isClaimed: Boolean(row.ownerId),
     webhookAlerts: Boolean(row.discordWebhookUrl),
     dmAlerts: row.dmAlerts,
-    alertLeadMinutes: row.alertLeadMinutes,
+    alertMinutes: row.alertMinutes,
     idleReminders: row.idleReminders,
     bedtimeCheck: row.bedtimeCheck,
     savedNight: row.timeZone ? { startHour: row.nightStartHour, endHour: row.nightEndHour } : null,

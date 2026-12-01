@@ -100,6 +100,17 @@ const STATES = [
     steps: [step(`document.querySelectorAll("details#account").forEach((d) => (d.open = true));`), step(`btn("Send test").click();`), step(`btn("Change webhook").click();`), step(`btn("I used a Builder Potion").click();`)],
   },
 
+  {
+    // Reminder chips: turn a third one on, then try a fourth (shows the "up to 3" hint)
+    page: "dashboard", name: "reminder-chips", path: "/dev/dashboard",
+    init: stub([["/api/village/notifications", 200, { success: true }]]),
+    steps: [
+      step(`document.querySelectorAll("details#account").forEach((d) => (d.open = true));`),
+      step(`document.querySelector('[aria-label="15 minutes before"]').click();`),
+      step(`document.querySelector('[aria-label="60 minutes before"]').click();`),
+      step(`document.querySelector('[aria-label="10 minutes before"]').click();`),
+    ],
+  },
   { page: "dashboard", name: "update-open", path: "/dev/dashboard", steps: [step(`btn("Update timers").click();`)] },
   {
     page: "dashboard", name: "update-wrong-village", path: "/dev/dashboard",

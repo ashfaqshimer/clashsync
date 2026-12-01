@@ -115,17 +115,16 @@ describe("POST /api/village/sync", () => {
     expect(cannon.entityName).not.toMatch(/Gear-Up/);
   });
 
-  it("doesn't re-alert an upgrade that was already alerted", async () => {
+  it("doesn't repeat reminders already sent before a re-sync", async () => {
     await sync(post("/api/village/sync", { rawJson: exportJson(now()) }));
-    const alertedAt = new Date("2026-01-01T00:00:00Z");
     const [cannon] = await currentUpgrades();
-    await testDb.update(upgrades).set({ notifiedAt: alertedAt }).where(eq(upgrades.id, cannon.id));
+    await testDb.update(upgrades).set({ lastAlertMinutes: 5 }).where(eq(upgrades.id, cannon.id));
 
     await sync(post("/api/village/sync", { rawJson: exportJson(now()) }));
     const [newCannon, newLab] = await currentUpgrades();
     expect(newCannon.id).not.toBe(cannon.id);
-    expect(newCannon.notifiedAt).toEqual(alertedAt);
-    expect(newLab.notifiedAt).toBeNull();
+    expect(newCannon.lastAlertMinutes).toBe(5);
+    expect(newLab.lastAlertMinutes).toBeNull();
   });
 
   it("keeps a running Research Potion across a re-sync", async () => {

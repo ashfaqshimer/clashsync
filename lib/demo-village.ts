@@ -41,7 +41,7 @@ export function demoVillage(now: number): VillageSnapshot {
     isClaimed: false,
     webhookAlerts: false,
     dmAlerts: false,
-    alertLeadMinutes: 5,
+    alertMinutes: [5],
     idleReminders: true,
     bedtimeCheck: false,
     savedNight: null,

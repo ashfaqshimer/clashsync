@@ -11,7 +11,7 @@ import {
   type SendResult,
 } from "@/lib/discord";
 import { appUrl } from "@/lib/app-url";
-import { isAlertLead } from "@/lib/alerts";
+import { MAX_ALERTS, normalizeAlertMinutes } from "@/lib/alerts";
 import { getVillageAccess } from "@/lib/ownership";
 import { openWebhookUrl, sealWebhookUrl } from "@/lib/secrets";
 import { normalizeTag, tagToSlug } from "@/lib/tags";
@@ -21,7 +21,7 @@ type Body = {
   tag?: unknown;
   webhookUrl?: unknown;
   dm?: unknown;
-  leadMinutes?: unknown;
+  alertMinutes?: unknown;
   idleReminders?: unknown;
   bedtimeCheck?: unknown;
   night?: unknown;
@@ -92,7 +92,8 @@ export async function PUT(request: NextRequest) {
 }
 
 /**
- * PATCH { tag, leadMinutes } → how early to alert (see lib/alerts.ts).
+ * PATCH { tag, alertMinutes, timeZone? } → which reminders to send, e.g. [5, 0] = 5 min
+ *   before and when done (see lib/alerts.ts). The time zone is saved for the night rule.
  * PATCH { tag, idleReminders } → the "anything sitting idle?" nudge on/off.
  * PATCH { tag, bedtimeCheck?, night?, timeZone? } → the bedtime check on/off and the
  *   owner's night ({startHour, endHour} in their IANA time zone). Either part alone is fine.
@@ -130,11 +131,14 @@ export async function PATCH(request: NextRequest) {
     return NextResponse.json({ success: true });
   }
 
-  if (body.leadMinutes !== undefined) {
-    if (!isAlertLead(body.leadMinutes)) return fail("Pick one of the offered alert times.", 400);
+  if (body.alertMinutes !== undefined) {
+    const alertMinutes = normalizeAlertMinutes(body.alertMinutes);
+    if (!alertMinutes) return fail(`Pick 1 to ${MAX_ALERTS} of the offered reminder times.`, 400);
+    if (body.timeZone !== undefined && !isTimeZone(body.timeZone)) return fail("Unknown time zone.", 400);
     await db
       .update(villages)
-      .set({ alertLeadMinutes: body.leadMinutes })
+      // The time zone lets the sweep keep reminders quiet during the owner's night
+      .set({ alertMinutes, ...(isTimeZone(body.timeZone) ? { timeZone: body.timeZone } : {}) })
       .where(eq(villages.id, village.id));
     return NextResponse.json({ success: true });
   }

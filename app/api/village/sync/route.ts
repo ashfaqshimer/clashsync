@@ -4,7 +4,7 @@ import type { BatchItem } from "drizzle-orm/batch";
 import { db } from "@/lib/db";
 import { boosts, villages, upgrades } from "@/lib/db/schema";
 import { parseVillageExport } from "@/lib/parser";
-import { carryOverNotified } from "@/lib/alerts";
+import { carryOverAlerts } from "@/lib/alerts";
 import { finishWithRunningBoost, POTIONS } from "@/lib/boosts";
 import { getSessionUser } from "@/lib/auth";
 import { accessDeniedMessage, getVillageAccess } from "@/lib/ownership";
@@ -152,7 +152,7 @@ export async function POST(request: NextRequest) {
         ];
 
     if (parseResult.upgrades.length > 0) {
-      // Don't re-alert upgrades the previous sync already alerted
+      // Don't repeat reminders the previous sync already sent
       const previous = village
         ? await db
             .select({
@@ -160,12 +160,12 @@ export async function POST(request: NextRequest) {
               targetLevel: upgrades.targetLevel,
               villageType: upgrades.villageType,
               isGearUp: upgrades.isGearUp,
-              notifiedAt: upgrades.notifiedAt,
+              lastAlertMinutes: upgrades.lastAlertMinutes,
             })
             .from(upgrades)
-            .where(and(eq(upgrades.villageId, villageId), isNotNull(upgrades.notifiedAt)))
+            .where(and(eq(upgrades.villageId, villageId), isNotNull(upgrades.lastAlertMinutes)))
         : [];
-      const notified = carryOverNotified(
+      const alerted = carryOverAlerts(
         previous,
         parseResult.upgrades.map((item) => ({ ...item, isGearUp: Boolean(item.isGearUp) }))
       );
@@ -173,7 +173,7 @@ export async function POST(request: NextRequest) {
       statements.push(
         db.insert(upgrades).values(
           parseResult.upgrades.map((item, i) => ({
-            notifiedAt: notified[i],
+            lastAlertMinutes: alerted[i],
             id: crypto.randomUUID(),
             villageId,
             dataId: item.dataId,

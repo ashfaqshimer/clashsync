@@ -5,13 +5,19 @@ import { useRouter } from "next/navigation";
 import { BedDouble, BellRing, Loader2, MessageCircle, Moon } from "lucide-react";
 import type { NightHours } from "@/lib/timeline";
 import { useNightHours } from "./tonight-card";
-import { ALERT_LEAD_OPTIONS, alertLeadLabel, SWEEP_INTERVAL_SECONDS } from "@/lib/alerts";
+import {
+  ALERT_MINUTE_OPTIONS,
+  alertChipLabel,
+  alertScheduleLabel,
+  MAX_ALERTS,
+  SWEEP_INTERVAL_SECONDS,
+} from "@/lib/alerts";
 import { IconChip } from "@/app/_components/ui/badge";
 import { Button, buttonClass } from "@/app/_components/ui/button";
 import { Card, Heading, Well } from "@/app/_components/ui/card";
 import { Hint } from "@/app/_components/ui/hint";
 
-type Action = "save" | "test" | "remove" | "dm-on" | "dm-off" | "lead" | "idle-on" | "idle-off" | "bed-on" | "bed-off";
+type Action = "save" | "test" | "remove" | "dm-on" | "dm-off" | "reminders" | "idle-on" | "idle-off" | "bed-on" | "bed-off";
 
 const METHOD: Record<Action, string> = {
   save: "PUT",
@@ -19,7 +25,7 @@ const METHOD: Record<Action, string> = {
   remove: "DELETE",
   "dm-on": "PATCH",
   "dm-off": "PATCH",
-  lead: "PATCH",
+  reminders: "PATCH",
   "idle-on": "PATCH",
   "idle-off": "PATCH",
   "bed-on": "PATCH",
@@ -32,7 +38,7 @@ const SUCCESS: Record<Action, string> = {
   remove: "Channel alerts turned off.",
   "dm-on": "DM alerts are on. Check your Discord DMs for a confirmation.",
   "dm-off": "DM alerts turned off.",
-  lead: "Alert time saved.",
+  reminders: "Reminders saved.",
   "idle-on": "Idle reminders are on.",
   "idle-off": "Idle reminders turned off.",
   "bed-on": "Bedtime check is on. Change your bedtime on the Tonight card.",
@@ -43,7 +49,7 @@ export function AlertsCard({
   tag,
   webhookOn,
   dmOn,
-  leadMinutes,
+  alertMinutes,
   idleReminders,
   bedtimeCheck,
   savedNight,
@@ -52,7 +58,7 @@ export function AlertsCard({
   tag: string;
   webhookOn: boolean;
   dmOn: boolean;
-  leadMinutes: number;
+  alertMinutes: number[];
   idleReminders: boolean;
   bedtimeCheck: boolean;
   savedNight: NightHours | null;
@@ -66,8 +72,21 @@ export function AlertsCard({
   const [pending, setPending] = useState<Action | null>(null);
   const [message, setMessage] = useState<{ text: string; tone: "ok" | "error" } | null>(null);
   const anyOn = webhookOn || dmOn;
+  // Chip taps show at once; dropped again if saving fails
+  const [draftMinutes, setDraftMinutes] = useState<number[] | null>(null);
+  const minutes = draftMinutes ?? alertMinutes;
+  const [chipHint, setChipHint] = useState<string | null>(null);
 
-  const call = async (action: Action, lead?: number) => {
+  const toggleReminder = (m: number) => {
+    const next = minutes.includes(m) ? minutes.filter((x) => x !== m) : [...minutes, m].sort((a, b) => b - a);
+    if (next.length === 0) return setChipHint("Keep at least one reminder.");
+    if (next.length > MAX_ALERTS) return setChipHint(`Up to ${MAX_ALERTS} reminders. Turn one off first.`);
+    setChipHint(null);
+    setDraftMinutes(next);
+    call("reminders", next);
+  };
+
+  const call = async (action: Action, reminders?: number[]) => {
     setPending(action);
     setMessage(null);
     try {
@@ -78,18 +97,20 @@ export function AlertsCard({
           tag,
           webhookUrl: action === "save" ? webhookUrl : undefined,
           dm: action === "dm-on" ? true : action === "dm-off" ? false : undefined,
-          leadMinutes: action === "lead" ? lead : undefined,
+          alertMinutes: action === "reminders" ? reminders : undefined,
           idleReminders: action === "idle-on" ? true : action === "idle-off" ? false : undefined,
           bedtimeCheck: action === "bed-on" ? true : action === "bed-off" ? false : undefined,
           // Turning it on saves the night and time zone it should follow
-          ...(action === "bed-on" && {
-            night,
+          ...(action === "bed-on" && { night }),
+          // Reminders use the time zone to stay quiet during the owner's night
+          ...((action === "bed-on" || action === "reminders") && {
             timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
           }),
         }),
       });
       const data = await res.json();
       if (!res.ok || !data.success) {
+        if (action === "reminders") setDraftMinutes(null);
         setMessage({ text: data.error ?? "Something went wrong.", tone: "error" });
         return;
       }
@@ -100,6 +121,7 @@ export function AlertsCard({
       setMessage({ text: SUCCESS[action], tone: "ok" });
       router.refresh();
     } catch {
+      if (action === "reminders") setDraftMinutes(null);
       setMessage({ text: "Couldn't reach ClashSync. Try again.", tone: "error" });
     } finally {
       setPending(null);
@@ -128,27 +150,44 @@ export function AlertsCard({
               </button>
             )}
           </div>
-          <div className="flex flex-wrap items-center gap-2 mt-2 text-sm font-semibold text-muted">
-            <label htmlFor="alert-lead">Alert me</label>
-            <select
-              id="alert-lead"
-              value={leadMinutes}
-              disabled={busy}
-              onChange={(e) => call("lead", Number(e.target.value))}
-              className="field !w-auto h-9 pl-2.5 pr-1 text-sm font-bold"
-            >
-              {ALERT_LEAD_OPTIONS.map((m) => (
-                <option key={m} value={m}>
-                  {alertLeadLabel(m).toLowerCase()}
-                </option>
-              ))}
-            </select>
-            {spinner("lead")}
-            <span className="text-xs text-faint basis-full sm:basis-auto">
-              {leadMinutes > 0
-                ? `arrives ${leadMinutes}–${leadMinutes + SWEEP_INTERVAL_SECONDS / 60} min before an upgrade finishes, so you can be in the game for it`
-                : `arrives within ${SWEEP_INTERVAL_SECONDS / 60} min after an upgrade finishes`}
-            </span>
+          <div className="mt-2 space-y-1.5">
+            <div className="flex items-center gap-2 text-sm font-semibold text-muted">
+              <span id="alert-reminders">Remind me</span>
+              <Hint label="reminders">
+                Pick up to {MAX_ALERTS}. Each upgrade gets one message per reminder, and each one arrives up to{" "}
+                {SWEEP_INTERVAL_SECONDS / 60} min early, never late. If you sync late, you get one message instead of
+                several. During your night ({hourName(night.startHour)} to {hourName(night.endHour)}, set on the
+                Tonight card) only the last one is sent.
+              </Hint>
+              {spinner("reminders")}
+            </div>
+            <div role="group" aria-labelledby="alert-reminders" className="flex flex-wrap gap-1.5">
+              {ALERT_MINUTE_OPTIONS.map((m) => {
+                const on = minutes.includes(m);
+                return (
+                  <button
+                    key={m}
+                    type="button"
+                    aria-pressed={on}
+                    aria-label={m === 0 ? "When it's done" : `${m} minutes before`}
+                    onClick={() => toggleReminder(m)}
+                    disabled={busy}
+                    className={buttonClass({ variant: on ? "green" : "stone", size: "sm", className: "min-w-12" })}
+                  >
+                    {alertChipLabel(m)}
+                  </button>
+                );
+              })}
+            </div>
+            <p className="text-xs font-semibold text-faint">
+              {chipHint ? (
+                <span className="text-gold-200">{chipHint}</span>
+              ) : (
+                <>
+                  {minutes.length} of {MAX_ALERTS} on · {alertScheduleLabel(minutes)}
+                </>
+              )}
+            </p>
           </div>
         </div>
       </div>

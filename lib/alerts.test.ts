@@ -1,11 +1,15 @@
 import { describe, expect, it } from "vitest";
 import {
   alertCutoff,
+  alertChipLabel,
   alertMessage,
-  carryOverNotified,
+  alertScheduleLabel,
+  carryOverAlerts,
+  dueReminder,
   freedSummary,
   idleReminderMessage,
-  isAlertLead,
+  normalizeAlertMinutes,
+  rearmAfterUndo,
   SWEEP_INTERVAL_SECONDS,
 } from "./alerts";
 
@@ -28,15 +32,6 @@ describe("alertCutoff", () => {
     const nextSweep = NOW + SWEEP_INTERVAL_SECONDS;
     expect(finish).toBeLessThanOrEqual(alertCutoff(nextSweep, lead));
     expect(finish - nextSweep).toBeGreaterThanOrEqual(lead * 60);
-  });
-});
-
-describe("isAlertLead", () => {
-  it("accepts only the offered options", () => {
-    expect(isAlertLead(5)).toBe(true);
-    expect(isAlertLead(0)).toBe(true);
-    expect(isAlertLead(7)).toBe(false);
-    expect(isAlertLead("5")).toBe(false);
   });
 });
 
@@ -78,25 +73,91 @@ describe("alertMessage", () => {
   });
 });
 
-describe("carryOverNotified", () => {
+describe("carryOverAlerts", () => {
   const wall = { dataId: 1000010, targetLevel: 15, villageType: "HOME", isGearUp: false };
-  const at = new Date("2026-01-01T00:00:00Z");
 
-  it("keeps the alerted mark for the same upgrade after a re-sync", () => {
-    expect(carryOverNotified([{ ...wall, notifiedAt: at }], [wall])).toEqual([at]);
+  it("keeps the reminders already sent for the same upgrade after a re-sync", () => {
+    expect(carryOverAlerts([{ ...wall, lastAlertMinutes: 5 }], [wall])).toEqual([5]);
+    expect(carryOverAlerts([{ ...wall, lastAlertMinutes: 0 }], [wall])).toEqual([0]);
   });
 
   it("ignores previous upgrades that weren't alerted, or differ", () => {
     const prev = [
-      { ...wall, notifiedAt: null },
-      { ...wall, targetLevel: 16, notifiedAt: at },
-      { ...wall, isGearUp: true, notifiedAt: at },
+      { ...wall, lastAlertMinutes: null },
+      { ...wall, targetLevel: 16, lastAlertMinutes: 5 },
+      { ...wall, isGearUp: true, lastAlertMinutes: 5 },
     ];
-    expect(carryOverNotified(prev, [wall])).toEqual([null]);
+    expect(carryOverAlerts(prev, [wall])).toEqual([null]);
   });
 
   it("matches one-to-one", () => {
-    expect(carryOverNotified([{ ...wall, notifiedAt: at }], [wall, wall])).toEqual([at, null]);
+    expect(carryOverAlerts([{ ...wall, lastAlertMinutes: 5 }], [wall, wall])).toEqual([5, null]);
+  });
+});
+
+describe("dueReminder", () => {
+  const at = (finishIn: number, lastSent: number | null = null) => ({ finish: NOW + finishIn, lastSent });
+  const S = SWEEP_INTERVAL_SECONDS;
+
+  it("sends each reminder once, in order", () => {
+    const minutes = [15, 5, 0];
+    expect(dueReminder(at(20 * 60), minutes, NOW)).toBeNull();
+    expect(dueReminder(at(15 * 60 + S), minutes, NOW)).toBe(15);
+    expect(dueReminder(at(10 * 60, 15), minutes, NOW)).toBeNull();
+    expect(dueReminder(at(5 * 60 + S, 15), minutes, NOW)).toBe(5);
+    expect(dueReminder(at(60, 5), minutes, NOW)).toBeNull();
+    expect(dueReminder(at(0, 5), minutes, NOW)).toBe(0);
+    expect(dueReminder(at(-60, 0), minutes, NOW)).toBeNull();
+  });
+
+  it("folds missed reminders into one catch-up message", () => {
+    // Synced with 3 min left: 15 and 5 are both past, send one (as the 5) and wait for "done"
+    expect(dueReminder(at(3 * 60), [15, 5, 0], NOW)).toBe(5);
+    // Synced after it finished: just "done"
+    expect(dueReminder(at(-60), [15, 5, 0], NOW)).toBe(0);
+  });
+
+  it("at night, only sends the last reminder", () => {
+    expect(dueReminder(at(5 * 60), [15, 5, 0], NOW, true)).toBeNull();
+    expect(dueReminder(at(0), [15, 5, 0], NOW, true)).toBe(0);
+    expect(dueReminder(at(5 * 60), [15, 5], NOW, true)).toBe(5);
+  });
+
+  it("picks up a reminder added after an earlier one was sent", () => {
+    expect(dueReminder(at(0, 5), [5, 0], NOW)).toBe(0);
+    expect(dueReminder(at(0, 5), [10, 5], NOW)).toBeNull();
+  });
+});
+
+describe("rearmAfterUndo", () => {
+  it("re-arms reminders that are back in the future", () => {
+    // Sent "done" after a potion; undone, the finish is 10 min away again
+    expect(rearmAfterUndo(0, [15, 5, 0], NOW + 10 * 60, NOW)).toBe(15);
+    expect(rearmAfterUndo(0, [5, 0], NOW + 10 * 60, NOW)).toBeNull();
+    expect(rearmAfterUndo(0, [0], NOW - 60, NOW)).toBe(0);
+    expect(rearmAfterUndo(null, [5, 0], NOW + 60, NOW)).toBeNull();
+  });
+});
+
+describe("reminder settings", () => {
+  it("accepts 1–3 offered times, deduplicated, largest first", () => {
+    expect(normalizeAlertMinutes([0, 5])).toEqual([5, 0]);
+    expect(normalizeAlertMinutes([5, 5])).toEqual([5]);
+    expect(normalizeAlertMinutes([])).toBeNull();
+    expect(normalizeAlertMinutes([60, 30, 15, 5])).toBeNull();
+    expect(normalizeAlertMinutes([7])).toBeNull();
+    expect(normalizeAlertMinutes(5)).toBeNull();
+    expect(normalizeAlertMinutes(["5"])).toBeNull();
+  });
+
+  it("describes the schedule in plain words", () => {
+    expect(alertScheduleLabel([0])).toBe("When it's done");
+    expect(alertScheduleLabel([5])).toBe("5 min before");
+    expect(alertScheduleLabel([5, 0])).toBe("5 min before, then when it's done");
+    expect(alertScheduleLabel([15, 5, 0])).toBe("15 and 5 min before, then when it's done");
+    expect(alertScheduleLabel([60, 30, 5])).toBe("1h, 30 and 5 min before");
+    expect(alertChipLabel(60)).toBe("1h");
+    expect(alertChipLabel(0)).toBe("Done");
   });
 });
 

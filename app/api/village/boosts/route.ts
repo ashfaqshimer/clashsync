@@ -13,6 +13,7 @@ import {
   type PotionKind,
 } from "@/lib/boosts";
 import { applyHelper, helperSlot, type HelperKind } from "@/lib/bedtime";
+import { rearmAfterUndo } from "@/lib/alerts";
 import { accessDeniedMessage, getVillageAccess } from "@/lib/ownership";
 import { normalizeTag } from "@/lib/tags";
 
@@ -165,7 +166,11 @@ export async function DELETE(request: NextRequest) {
     const endColumn = BOOST_COLUMN[kind];
     const ids = latest.changes.map((c) => c.upgradeId);
     const current = await db
-      .select({ id: upgrades.id, currentFinishTime: upgrades.currentFinishTime })
+      .select({
+        id: upgrades.id,
+        currentFinishTime: upgrades.currentFinishTime,
+        lastAlertMinutes: upgrades.lastAlertMinutes,
+      })
       .from(upgrades)
       .where(inArray(upgrades.id, ids));
 
@@ -184,8 +189,16 @@ export async function DELETE(request: NextRequest) {
       ...latest.changes.map((c) =>
         db
           .update(upgrades)
-          // If the potion made it finish (and alert) early, re-arm the alert
-          .set({ currentFinishTime: c.from, ...(c.from > now ? { notifiedAt: null } : {}) })
+          // Re-arm reminders the potion pulled into the past that are back in the future
+          .set({
+            currentFinishTime: c.from,
+            lastAlertMinutes: rearmAfterUndo(
+              current.find((r) => r.id === c.upgradeId)?.lastAlertMinutes ?? null,
+              village.alertMinutes,
+              c.from,
+              now
+            ),
+          })
           .where(eq(upgrades.id, c.upgradeId))
       ),
       db

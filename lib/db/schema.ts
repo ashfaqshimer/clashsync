@@ -16,6 +16,7 @@ import {
 // Relative imports: drizzle-kit loads this file without the @/ alias
 import { UPGRADE_TYPES, VILLAGE_TYPES } from "../types";
 import { BOOST_KINDS } from "../boosts";
+import { ALERT_MINUTE_OPTIONS, MAX_ALERTS } from "../alerts";
 
 /*
  * Conventions
@@ -142,7 +143,10 @@ export const villages = pgTable(
     // Encrypted with lib/secrets.ts (it can post to the channel). Never sent to the client.
     discordWebhookUrl: text("discord_webhook_url"),
     dmAlerts: boolean("dm_alerts").default(false).notNull(), // DM the owner (needs ownerId)
-    // Alert this many minutes before an upgrade finishes (0 = when done). See lib/alerts.ts
+    // Reminders, in minutes before an upgrade finishes (0 = when done), largest first, 1–3 of
+    // ALERT_MINUTE_OPTIONS. One message per reminder per upgrade. See lib/alerts.ts
+    alertMinutes: integer("alert_minutes").array().default(sql`'{5}'`).notNull(),
+    // Deprecated: replaced by alert_minutes; unused, dropped by the next migration
     alertLeadMinutes: integer("alert_lead_minutes").default(5).notNull(),
     // "Something may be idle" nudge, an hour after an upgrade finishes with no re-sync (lib/notify.ts)
     idleReminders: boolean("idle_reminders").default(true).notNull(),
@@ -164,6 +168,10 @@ export const villages = pgTable(
   (table) => [
     index("villages_owner_idx").on(table.ownerId),
     check("villages_alert_lead_check", sql`${table.alertLeadMinutes} between 0 and 1440`),
+    check(
+      "villages_alert_minutes_check",
+      sql`cardinality(${table.alertMinutes}) between 1 and ${sql.raw(String(MAX_ALERTS))} and ${table.alertMinutes} <@ array[${sql.raw(ALERT_MINUTE_OPTIONS.join(", "))}]::integer[]`
+    ),
     check("villages_night_hours_check", sql`${table.nightStartHour} between 0 and 23 and ${table.nightEndHour} between 0 and 23`),
   ]
 );
@@ -190,14 +198,19 @@ export const upgrades = pgTable(
     currentFinishTime: bigint("current_finish_time", { mode: "number" }).notNull(), // After potions
     isGearUp: boolean("is_gear_up").default(false).notNull(),
     isExtraSlot: boolean("is_extra_slot").default(false).notNull(),
-    notifiedAt: timestamp("notified_at", { withTimezone: true }), // Set when the notify sweep claims this upgrade
+    // Smallest reminder (villages.alert_minutes) already sent for this upgrade; null = none yet
+    lastAlertMinutes: integer("last_alert_minutes"),
+    // Deprecated: replaced by last_alert_minutes; unused, dropped by the next migration
+    notifiedAt: timestamp("notified_at", { withTimezone: true }),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
   },
   (table) => [
     index("upgrades_village_idx").on(table.villageId),
-    // The alert sweep: un-notified upgrades by finish time
-    index("upgrades_pending_alert_idx").on(table.currentFinishTime).where(sql`${table.notifiedAt} is null`),
+    // The alert sweep: upgrades that may still have a reminder to send, by finish time
+    index("upgrades_pending_alert_idx")
+      .on(table.currentFinishTime)
+      .where(sql`${table.lastAlertMinutes} is null or ${table.lastAlertMinutes} > 0`),
     check("upgrades_category_check", oneOf(table.category, UPGRADE_TYPES)),
     check("upgrades_village_type_check", oneOf(table.villageType, VILLAGE_TYPES)),
   ]

@@ -74,5 +74,5 @@
 - **Stack:** Neon Postgres + Drizzle ORM, Better Auth (Discord login), hand-written Tailwind v4 design system (no shadcn/ui), Vitest.
 - **Schema:** `villages` (one per player tag, owned by an `auth_user`) replaced the planned `users` table. `upgrades` holds only the current timers: each sync deletes the village's rows and inserts new ones (no status, no `qstash_message_id`). `boosts` logs potions so the latest can be undone. Full column list: `CONTEXT.md` §4 and `lib/db/schema.ts`.
 - **Potions:** Builder Potion = 10× for 1h (up to 9h saved), plus a Research Potion (24× for 1h). Both are modelled as a speed-up window rather than a flat 9h subtraction.
-- **Alerts:** no per-upgrade QStash messages. One QStash schedule runs a sweep every 2 min (`/api/cron/notify`) that alerts a chosen number of minutes *before* the finish, via channel webhook (stored encrypted) and/or bot DM.
+- **Alerts:** no per-upgrade QStash messages. One QStash schedule runs a sweep every 2 min (`/api/cron/notify`) that sends up to three reminders per upgrade at chosen times (e.g. 5 min before, then when done), via channel webhook (stored encrypted) and/or bot DM.
 

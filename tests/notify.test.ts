@@ -39,15 +39,18 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-async function seedVillage(opts: { lead?: number; webhook?: boolean; dm?: boolean } = {}) {
+async function seedVillage(
+  opts: { lead?: number; minutes?: number[]; webhook?: boolean; dm?: boolean; timeZone?: string } = {}
+) {
   await createAccount("alice", "discord-alice");
   await testDb.insert(villages).values({
     id: VILLAGE_ID,
     playerTag: "#PYL",
     ownerId: "alice",
-    alertLeadMinutes: opts.lead ?? 5,
+    alertMinutes: opts.minutes ?? [opts.lead ?? 5],
     discordWebhookUrl: opts.webhook === false ? null : await sealWebhookUrl(WEBHOOK),
     dmAlerts: opts.dm ?? false,
+    timeZone: opts.timeZone ?? null,
   });
 }
 
@@ -70,7 +73,7 @@ async function seedUpgrade(finishIn: number, name = `Upgrade ${++seq}`, flags: {
 }
 
 const notified = async (id: string) =>
-  (await testDb.select().from(upgrades).where(eq(upgrades.id, id)))[0].notifiedAt;
+  (await testDb.select().from(upgrades).where(eq(upgrades.id, id)))[0].lastAlertMinutes;
 
 describe("runNotificationSweep", () => {
   it("alerts within lead + one sweep interval, and not earlier", async () => {
@@ -160,6 +163,59 @@ describe("runNotificationSweep", () => {
     replies = { webhook: 503, dm: 200 };
     expect(await runNotificationSweep(NOW)).toMatchObject({ sent: 1, retrying: 0 });
     expect(await notified(id)).not.toBeNull();
+  });
+
+  it("sends each reminder in turn: 15 min, 5 min, then done", async () => {
+    await seedVillage({ minutes: [15, 5, 0] });
+    const id = await seedUpgrade(16 * 60, "Cannon");
+
+    expect(await runNotificationSweep(NOW)).toMatchObject({ sent: 1 });
+    expect(await notified(id)).toBe(15);
+    expect(await runNotificationSweep(NOW + 120)).toMatchObject({ claimed: 0 });
+    expect(await runNotificationSweep(NOW + 600)).toMatchObject({ sent: 1 });
+    expect(await notified(id)).toBe(5);
+    expect(await runNotificationSweep(NOW + 16 * 60)).toMatchObject({ sent: 1 });
+    expect(await notified(id)).toBe(0);
+    expect(await runNotificationSweep(NOW + 18 * 60)).toMatchObject({ claimed: 0 });
+
+    expect(calls).toHaveLength(3);
+    expect(calls[0].content).toContain("Heads-up");
+    expect(calls[2].content).toContain("is ready");
+  });
+
+  it("folds missed reminders into one message after a late sync", async () => {
+    await seedVillage({ minutes: [15, 5, 0] });
+    const id = await seedUpgrade(3 * 60);
+    expect(await runNotificationSweep(NOW)).toMatchObject({ sent: 1 });
+    expect(await notified(id)).toBe(5);
+    expect(await runNotificationSweep(NOW + 120)).toMatchObject({ claimed: 0 });
+    expect(await runNotificationSweep(NOW + 180)).toMatchObject({ sent: 1 });
+    expect(calls).toHaveLength(2);
+  });
+
+  it("only sends the last reminder during the owner's night", async () => {
+    // NOW is 00:00 in Los Angeles: inside the default 11 PM – 7 AM night
+    await seedVillage({ minutes: [15, 5, 0], timeZone: "America/Los_Angeles" });
+    await seedUpgrade(10 * 60);
+    expect(await runNotificationSweep(NOW)).toMatchObject({ claimed: 0 });
+    expect(await runNotificationSweep(NOW + 10 * 60)).toMatchObject({ sent: 1 });
+    expect(calls).toHaveLength(1);
+    expect(calls[0].content).toContain("is ready");
+  });
+
+  it("sends every reminder in the daytime of the owner's time zone", async () => {
+    // NOW is 13:30 in Colombo
+    await seedVillage({ minutes: [15, 5, 0], timeZone: "Asia/Colombo" });
+    await seedUpgrade(10 * 60);
+    expect(await runNotificationSweep(NOW)).toMatchObject({ sent: 1 });
+  });
+
+  it("never sends the same reminder twice from overlapping runs", async () => {
+    await seedVillage({ minutes: [5, 0] });
+    await seedUpgrade(60);
+    const runs = await Promise.all([runNotificationSweep(NOW), runNotificationSweep(NOW)]);
+    expect(runs.reduce((n, r) => n + r.claimed, 0)).toBe(1);
+    expect(calls).toHaveLength(1);
   });
 });
 

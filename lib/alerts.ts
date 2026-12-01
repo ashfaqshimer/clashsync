@@ -1,11 +1,12 @@
 /**
  * Alert timing and wording. Pure and client-safe (the alerts card imports the
- * lead-time options). All times are Unix seconds.
+ * reminder options). All times are Unix seconds.
  *
- * Alerts go out *before* an upgrade finishes, so the player can open the game
- * in time. The sweep only runs every SWEEP_INTERVAL_SECONDS, so an upgrade is
- * picked up once it finishes within `lead + interval`: the message always
- * arrives between `lead` and `lead + interval` before the finish, never later.
+ * Each village picks up to MAX_ALERTS reminders (e.g. 5 min before, then when
+ * it's done). The sweep only runs every SWEEP_INTERVAL_SECONDS, so a reminder
+ * `m` minutes before is picked up once the upgrade finishes within
+ * `m + interval`: it arrives between `m` and `m + interval` minutes before the
+ * finish, never later.
  */
 
 import type { UpgradeType } from "./types";
@@ -14,21 +15,86 @@ import { describeFix, type BedtimeFix } from "./bedtime";
 /** Must match the QStash schedule in scripts/setup-qstash-schedule.ts. */
 export const SWEEP_INTERVAL_SECONDS = 120;
 
-/** Minutes before the finish. 0 = when it's done. */
-export const ALERT_LEAD_OPTIONS = [0, 2, 5, 10, 15, 30] as const;
-export const DEFAULT_ALERT_LEAD_MINUTES = 5;
+/**
+ * Reminder times a village can pick, in minutes before the finish (0 = when
+ * it's done), largest first. No 1-minute option: the 2-minute sweep can't hit
+ * it. Must match the CHECK on villages.alert_minutes.
+ */
+export const ALERT_MINUTE_OPTIONS = [60, 30, 15, 10, 5, 2, 0] as const;
+export const MAX_ALERTS = 3;
+export const DEFAULT_ALERT_MINUTES: readonly number[] = [5];
 
-export function isAlertLead(value: unknown): value is (typeof ALERT_LEAD_OPTIONS)[number] {
-  return ALERT_LEAD_OPTIONS.includes(value as (typeof ALERT_LEAD_OPTIONS)[number]);
+/** A valid reminder list → distinct values, largest first. Anything else → null. */
+export function normalizeAlertMinutes(value: unknown): number[] | null {
+  if (!Array.isArray(value)) return null;
+  if (!value.every((m) => ALERT_MINUTE_OPTIONS.includes(m as (typeof ALERT_MINUTE_OPTIONS)[number]))) return null;
+  const minutes = [...new Set(value as number[])].sort((a, b) => b - a);
+  return minutes.length >= 1 && minutes.length <= MAX_ALERTS ? minutes : null;
 }
 
-export function alertLeadLabel(minutes: number): string {
-  return minutes === 0 ? "When it's done" : `${minutes} min before`;
+/** Chip label: "1h", "15m", "Done". */
+export function alertChipLabel(minutes: number): string {
+  if (minutes === 0) return "Done";
+  return minutes % 60 === 0 ? `${minutes / 60}h` : `${minutes}m`;
 }
 
-/** Upgrades finishing at or before this get alerted in a sweep at `now`. */
+const listJoin = (parts: string[]) =>
+  parts.length <= 1 ? (parts[0] ?? "") : `${parts.slice(0, -1).join(", ")} and ${parts[parts.length - 1]}`;
+
+/** "15 and 5 min before, then when it's done" (sentence case). */
+export function alertScheduleLabel(minutes: readonly number[]): string {
+  const sorted = [...minutes].sort((a, b) => b - a);
+  const before = sorted.filter((m) => m > 0);
+  const whenDone = sorted.includes(0);
+  if (before.length === 0) return "When it's done";
+  // "1h and 5 min", "15 and 5 min": only the last plain-minutes value carries the unit
+  const lastMin = before.findLastIndex((m) => m % 60 !== 0);
+  const parts = before.map((m, i) => (m % 60 === 0 ? `${m / 60}h` : i === lastMin ? `${m} min` : `${m}`));
+  return `${listJoin(parts)} before${whenDone ? ", then when it's done" : ""}`;
+}
+
+/** Upgrades finishing at or before this are due their `leadMinutes` reminder in a sweep at `now`. */
 export function alertCutoff(now: number, leadMinutes: number): number {
   return now + leadMinutes * 60 + (leadMinutes > 0 ? SWEEP_INTERVAL_SECONDS : 0);
+}
+
+/**
+ * Which reminder a sweep at `now` sends for one upgrade: the smallest one that
+ * is due and not sent yet (`lastSent` = smallest one already sent). Reminders
+ * that were missed (late sync, a potion pulled the finish in) fold into that
+ * one message instead of arriving in a burst. During the owner's night only
+ * the last reminder (closest to the finish) counts. null = nothing to send.
+ */
+export function dueReminder(
+  upgrade: { finish: number; lastSent: number | null },
+  minutes: readonly number[],
+  now: number,
+  atNight = false
+): number | null {
+  const last = Math.min(...minutes);
+  const due = minutes.filter(
+    (m) =>
+      (upgrade.lastSent === null || m < upgrade.lastSent) &&
+      (!atNight || m === last) &&
+      upgrade.finish <= alertCutoff(now, m)
+  );
+  return due.length > 0 ? Math.min(...due) : null;
+}
+
+/**
+ * Undoing a potion moves a finish later again. Reminders whose time is back in
+ * the future are re-armed; the ones that would still have gone out stay sent.
+ * Returns the new `lastSent`.
+ */
+export function rearmAfterUndo(
+  lastSent: number | null,
+  minutes: readonly number[],
+  finish: number,
+  now: number
+): number | null {
+  if (lastSent === null) return null;
+  const stillSent = minutes.filter((m) => m >= lastSent && finish - m * 60 <= now);
+  return stillSent.length > 0 ? Math.min(...stillSent) : null;
 }
 
 export interface AlertItem {
@@ -126,21 +192,21 @@ const identityKey = (u: UpgradeIdentity) =>
   `${u.dataId}|${u.targetLevel}|${u.villageType}|${u.isGearUp ? 1 : 0}`;
 
 /**
- * A re-sync replaces every upgrade row, so without this an upgrade that was
- * already alerted would be alerted again (likely, since players re-sync right
- * when they open the game after an early alert). Returns, for each new
- * upgrade, the `notifiedAt` of a matching already-alerted previous one.
- * Matches are one-to-one, so two identical walls only inherit one mark each.
+ * A re-sync replaces every upgrade row, so without this an upgrade's reminders
+ * would start over (likely re-sent, since players re-sync right when they open
+ * the game after an early alert). Returns, for each new upgrade, the
+ * `lastAlertMinutes` of a matching already-alerted previous one. Matches are
+ * one-to-one, so two identical walls only inherit one mark each.
  */
-export function carryOverNotified<T extends UpgradeIdentity>(
-  previous: (UpgradeIdentity & { notifiedAt: Date | null })[],
+export function carryOverAlerts<T extends UpgradeIdentity>(
+  previous: (UpgradeIdentity & { lastAlertMinutes: number | null })[],
   next: T[]
-): (Date | null)[] {
-  const pool = new Map<string, Date[]>();
+): (number | null)[] {
+  const pool = new Map<string, number[]>();
   for (const p of previous) {
-    if (!p.notifiedAt) continue;
+    if (p.lastAlertMinutes === null) continue;
     const key = identityKey(p);
-    pool.set(key, [...(pool.get(key) ?? []), p.notifiedAt]);
+    pool.set(key, [...(pool.get(key) ?? []), p.lastAlertMinutes]);
   }
   return next.map((n) => pool.get(identityKey(n))?.shift() ?? null);
 }

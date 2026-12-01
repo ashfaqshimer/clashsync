@@ -392,7 +392,7 @@ export function LiveDashboard({
           collapsed={setupDone}
           webhookOn={village.webhookAlerts}
           dmOn={village.dmAlerts}
-          leadMinutes={village.alertLeadMinutes}
+          alertMinutes={village.alertMinutes}
         >
           {isOwner && (
             <div id="alerts" className="scroll-mt-20">
@@ -400,7 +400,7 @@ export function LiveDashboard({
                 tag={village.playerTag}
                 webhookOn={village.webhookAlerts}
                 dmOn={village.dmAlerts}
-                leadMinutes={village.alertLeadMinutes}
+                alertMinutes={village.alertMinutes}
                 idleReminders={village.idleReminders}
                 bedtimeCheck={village.bedtimeCheck}
                 savedNight={village.savedNight}

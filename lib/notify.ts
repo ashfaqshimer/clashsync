@@ -3,12 +3,14 @@ import { db } from "@/lib/db";
 import { authAccounts, upgrades, villages } from "@/lib/db/schema";
 import { appUrl } from "@/lib/app-url";
 import {
+  ALERT_MINUTE_OPTIONS,
+  alertCutoff,
   alertMessage,
   bedtimeCheckMessage,
+  dueReminder,
   IDLE_AFTER_SECONDS,
   IDLE_WINDOW_SECONDS,
   idleReminderMessage,
-  SWEEP_INTERVAL_SECONDS,
 } from "@/lib/alerts";
 import { sendDiscordDm, sendDiscordMessage } from "@/lib/discord";
 import { tagToSlug } from "@/lib/tags";
@@ -92,27 +94,61 @@ async function deliver(recipient: Recipient, message: (tag: string) => string): 
   return results.some((r) => !r.ok && r.retry) ? "retry" : "failed";
 }
 
+/** True during the owner's saved night. No saved time zone → never (the server can't know). */
+function isOwnersNight(v: { timeZone: string | null; startHour: number; endHour: number }, now: number): boolean {
+  if (!v.timeZone || !isTimeZone(v.timeZone)) return false;
+  const night = nightWindow(now, timeZoneOffsetMinutes(v.timeZone, now), {
+    startHour: v.startHour,
+    endHour: v.endHour,
+  });
+  return night.start <= now && now < night.end;
+}
+
+interface AlertMark {
+  id: string;
+  from: number | null;
+  to: number | null;
+}
+
 /**
- * Claims every ACTIVE, un-notified upgrade that finishes within its village's
- * alert lead time (see lib/alerts.ts), then sends one Discord message per
- * village. The claim is a single UPDATE … WHERE notified_at IS NULL, so
- * overlapping runs can never notify the same upgrade.
+ * Compare-and-set on upgrades.last_alert_minutes: a row only moves if it still
+ * has the `from` value, so overlapping sweeps can never send the same reminder
+ * twice. One UPDATE per distinct (from, to) pair, of which there are only a few.
+ * Returns the ids that moved.
+ */
+async function markAlerts(marks: AlertMark[]): Promise<Set<string>> {
+  const groups = new Map<string, AlertMark[]>();
+  for (const m of marks) {
+    const key = `${m.from}|${m.to}`;
+    groups.set(key, [...(groups.get(key) ?? []), m]);
+  }
+  const moved = await Promise.all(
+    [...groups.values()].map(([first, ...rest]) =>
+      db
+        .update(upgrades)
+        .set({ lastAlertMinutes: first.to })
+        .where(
+          and(
+            inArray(upgrades.id, [first, ...rest].map((m) => m.id)),
+            first.from === null ? isNull(upgrades.lastAlertMinutes) : eq(upgrades.lastAlertMinutes, first.from)
+          )
+        )
+        .returning({ id: upgrades.id })
+    )
+  );
+  return new Set(moved.flat().map((r) => r.id));
+}
+
+/**
+ * Sends each upgrade's reminders (villages.alert_minutes, e.g. 5 min before
+ * and when done) as they come due, one Discord message per village per run.
+ * Which reminder is due is decided by dueReminder() in lib/alerts.ts (missed
+ * ones fold into one message; at night only the last one counts), and each
+ * send is claimed with a compare-and-set on last_alert_minutes first.
  */
 export async function runNotificationSweep(now = Math.floor(Date.now() / 1000)): Promise<SweepSummary> {
-  // Same as alertCutoff(), per village: lead > 0 adds one sweep interval
-  const cutoff = sql`${now} + ${villages.alertLeadMinutes} * 60 + case when ${villages.alertLeadMinutes} > 0 then ${SWEEP_INTERVAL_SECONDS} else 0 end`;
-  const claimed: Finished[] = await db
-    .update(upgrades)
-    .set({ notifiedAt: new Date() })
-    .from(villages)
-    .where(
-      and(
-        eq(upgrades.villageId, villages.id),
-        isNull(upgrades.notifiedAt),
-        lte(upgrades.currentFinishTime, cutoff)
-      )
-    )
-    .returning({
+  const candidates = await db
+    .select({
       id: upgrades.id,
       villageId: upgrades.villageId,
       entityName: upgrades.entityName,
@@ -120,7 +156,45 @@ export async function runNotificationSweep(now = Math.floor(Date.now() / 1000)):
       isExtraSlot: upgrades.isExtraSlot,
       targetLevel: upgrades.targetLevel,
       currentFinishTime: upgrades.currentFinishTime,
-    });
+      lastSent: upgrades.lastAlertMinutes,
+      minutes: villages.alertMinutes,
+      timeZone: villages.timeZone,
+      startHour: villages.nightStartHour,
+      endHour: villages.nightEndHour,
+    })
+    .from(upgrades)
+    .innerJoin(villages, eq(upgrades.villageId, villages.id))
+    .where(
+      and(
+        // Same predicate as upgrades_pending_alert_idx
+        or(isNull(upgrades.lastAlertMinutes), gt(upgrades.lastAlertMinutes, 0)),
+        // Nothing further out than the earliest reminder on offer can be due
+        lte(upgrades.currentFinishTime, alertCutoff(now, Math.max(...ALERT_MINUTE_OPTIONS))),
+        // Still has a reminder left
+        or(
+          isNull(upgrades.lastAlertMinutes),
+          sql`${upgrades.lastAlertMinutes} > (select min(m) from unnest(${villages.alertMinutes}) as m)`
+        )
+      )
+    );
+
+  const nightOf = new Map<string, boolean>();
+  const picks: (Finished & { mark: AlertMark; stale: boolean })[] = [];
+  for (const c of candidates) {
+    const stale = c.currentFinishTime < now - STALE_AFTER_SECONDS;
+    let next: number | null;
+    if (stale) {
+      // Cron gap or an old export: never announce, just mark every reminder done
+      next = Math.min(...c.minutes);
+    } else {
+      if (!nightOf.has(c.villageId)) nightOf.set(c.villageId, isOwnersNight(c, now));
+      next = dueReminder({ finish: c.currentFinishTime, lastSent: c.lastSent }, c.minutes, now, nightOf.get(c.villageId));
+    }
+    if (next !== null) picks.push({ ...c, stale, mark: { id: c.id, from: c.lastSent, to: next } });
+  }
+
+  const movedIds = picks.length > 0 ? await markAlerts(picks.map((p) => p.mark)) : new Set<string>();
+  const claimed = picks.filter((p) => movedIds.has(p.id));
 
   const summary: SweepSummary = {
     claimed: claimed.length,
@@ -132,11 +206,11 @@ export async function runNotificationSweep(now = Math.floor(Date.now() / 1000)):
   };
   if (claimed.length === 0) return summary;
 
-  const fresh = claimed.filter((u) => u.currentFinishTime >= now - STALE_AFTER_SECONDS);
+  const fresh = claimed.filter((u) => !u.stale);
   summary.skippedStale = claimed.length - fresh.length;
   if (fresh.length === 0) return summary;
 
-  const byVillage = new Map<string, Finished[]>();
+  const byVillage = new Map<string, typeof fresh>();
   for (const u of fresh) byVillage.set(u.villageId, [...(byVillage.get(u.villageId) ?? []), u]);
 
   const recipientById = await loadRecipients([...byVillage.keys()]);
@@ -157,10 +231,7 @@ export async function runNotificationSweep(now = Math.floor(Date.now() / 1000)):
         // Nothing got through: release the claim so the next run tries again
         // (until it goes stale). A partial success isn't retried, to avoid duplicates.
         summary.retrying += items.length;
-        await db
-          .update(upgrades)
-          .set({ notifiedAt: null })
-          .where(inArray(upgrades.id, items.map((i) => i.id)));
+        await markAlerts(items.map((i) => ({ id: i.id, from: i.mark.to, to: i.mark.from })));
       } else if (outcome === "no_destination") {
         summary.skippedNoDestination += items.length;
       } else {
